@@ -1,21 +1,21 @@
 {
-  "tag_name": "v7.30.0.8",
-  "name": "Dalamud 7.30.0.8",
-  "published_at": "2026-11-30T18:24:54Z",
+  "tag_name": "v7.30.0.10",
+  "name": "Dalamud 7.30.0.10",
+  "published_at": "2026-12-06T14:58:17Z",
   "assets": [
     {
       "name": "latest.7z",
-      "browser_download_url": "https://github.com/ffxiv-tc-port/Dalamud/releases/download/v7.30.0.8/latest.7z",
+      "browser_download_url": "https://github.com/ffxiv-tc-port/Dalamud/releases/download/v7.30.0.10/latest.7z",
       "mirrors": [],
-      "size": 25458674,
-      "sha256": "efcc97bf416bb6b668ba393adef59de8791ca0fdb155c0729325c774083d2a42"
+      "size": 25472569,
+      "sha256": "4f30b2cd71193453f0a7447f04d8b76aaeb95668fe946f931e82aa3fde8efc60"
     },
     {
       "name": "hashes.json",
-      "browser_download_url": "https://github.com/ffxiv-tc-port/Dalamud/releases/download/v7.30.0.8/hashes.json",
+      "browser_download_url": "https://github.com/ffxiv-tc-port/Dalamud/releases/download/v7.30.0.10/hashes.json",
       "mirrors": [],
       "size": 6503,
-      "sha256": "d4823b8b7fc65b2ce7da3a244b035e727b74a3f12f2e737b2298cb7ac1caf35a"
+      "sha256": "397f95e79cd901611d280a3bd278c30a162ca232cb48e913fd5644cc0f60bbd4"
     }
   ]
 }

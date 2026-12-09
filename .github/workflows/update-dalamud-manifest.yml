@@ -6,10 +6,12 @@ on:
     - cron: "17 */6 * * *"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   update:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
 
     steps:

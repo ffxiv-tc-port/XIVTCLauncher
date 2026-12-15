@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using FFXIVSimpleLauncher.Models;
@@ -19,19 +20,32 @@ public class GameUpdateService
     private const int MAX_RETRY_COUNT = 3;
     private const int RETRY_DELAY_MS = 2000;
 
+    // 檔名來自未加密的 HTTP 回應，只接受官方補丁的命名格式。
+    private static readonly Regex PatchFileName = new(
+        @"\A[DH][0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{4}\.[0-9]{4}[a-z]?\.patch\z", RegexOptions.IgnoreCase);
+
+    private static readonly Regex ExpansionInUrl = new(@"/ex([0-9]+)/");
+
     private readonly PatchListParser _patchListParser;
     private readonly HttpClient _httpClient;
     private readonly DirectoryInfo _patchDirectory;
+    private readonly Func<string, IReadOnlyList<string>> _findBlockers;
+    private readonly Func<string, long?> _getFreeSpace;
+    private readonly TimeSpan _retryDelay;
 
     private CancellationTokenSource? _cts;
     private Stopwatch _downloadStopwatch = new();
     private long _downloadedBytes;
+    private long _networkBytes;
     private long _lastReportedBytes;
     private DateTime _lastSpeedUpdate;
 
     public event Action<string>? StatusChanged;
     public event Action<double>? ProgressChanged;
     public event Action<UpdateDetailedProgress>? DetailedProgressChanged;
+
+    /// <summary>下載放得下、但安裝時可能不夠放：傳入說明，回傳是否仍要繼續。沒有設定時直接繼續。</summary>
+    public Func<string, bool>? ConfirmLowDiskSpace { get; set; }
 
     public UpdateState State { get; private set; } = UpdateState.Idle;
     public string? ErrorMessage { get; private set; }
@@ -44,17 +58,27 @@ public class GameUpdateService
         Installing,
         Completed,
         Failed,
-        Cancelled
+        Cancelled,
+        /// <summary>沒有開始或中途停下：使用者要先關閉 <see cref="ErrorMessage"/> 列出的程式。</summary>
+        Blocked
     }
 
     public GameUpdateService() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FFXIVSimpleLauncher", "Patches")) { }
 
-    internal GameUpdateService(string patchDirectory)
+    internal GameUpdateService(
+        string patchDirectory,
+        Func<string, IReadOnlyList<string>>? findBlockers = null,
+        HttpClient? httpClient = null,
+        Func<string, long?>? getFreeSpace = null,
+        TimeSpan? retryDelay = null)
     {
+        _findBlockers = findBlockers ?? InstallationUsage.FindBlockers;
+        _getFreeSpace = getFreeSpace ?? GetFreeSpace;
+        _retryDelay = retryDelay ?? TimeSpan.FromMilliseconds(RETRY_DELAY_MS);
         _patchListParser = new PatchListParser();
         _patchListParser.StatusChanged += status => StatusChanged?.Invoke(status);
 
-        _httpClient = DownloadHttpClientFactory.Create(TimeSpan.FromMinutes(30));
+        _httpClient = httpClient ?? DownloadHttpClientFactory.Create(TimeSpan.FromMinutes(30));
         _httpClient.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true };
         _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("XIVTCLauncher/1.0");
 
@@ -115,8 +139,7 @@ public class GameUpdateService
             }
 
             // 有更新，解析補丁清單
-            result.RequiredPatches = ParsePatchResponse(patchResponse);
-            result.NeedsUpdate = result.RequiredPatches.Count > 0;
+            ApplyPatchResponse(result, patchResponse);
 
             if (result.NeedsUpdate)
             {
@@ -202,13 +225,15 @@ public class GameUpdateService
 
         var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
 
-        // 檢查是否有實際的補丁 URL
-        if (!responseBody.Contains("http://patch-dl.ffxiv.com.tw"))
-        {
-            return null;
-        }
-
         return responseBody;
+    }
+
+    /// <summary>清單讀不懂時擲例外，並保留 <see cref="UpdateCheckResult.NeedsUpdate"/>＝true，讓畫面不放行登入。</summary>
+    internal static void ApplyPatchResponse(UpdateCheckResult result, string response)
+    {
+        result.NeedsUpdate = true;
+        result.RequiredPatches = ParsePatchResponse(response);
+        result.NeedsUpdate = result.RequiredPatches.Count > 0;
     }
 
     /// <summary>
@@ -221,7 +246,7 @@ public class GameUpdateService
     /// 範例:
     /// 366840724	366356708	2	2	2025.05.29.0000.0000	sha1	50000000	hash1,hash2...	http://patch-dl.ffxiv.com.tw/game/ex1/be3c0f25/D2025.05.29.0000.0000.patch
     /// </remarks>
-    private List<PatchInfo> ParsePatchResponse(string response)
+    internal static List<PatchInfo> ParsePatchResponse(string response)
     {
         var patches = new List<PatchInfo>();
 
@@ -239,24 +264,25 @@ public class GameUpdateService
 
             var parts = trimmedLine.Split('\t');
 
-            // 格式: size, totalSize, count, parts, version, hashType, blockSize, hashes, url
-            if (parts.Length < 9) continue;
+            // 不是補丁行（multipart 的其他文字）
+            if (parts.Length == 1 && !trimmedLine.Contains(".patch", StringComparison.OrdinalIgnoreCase)) continue;
 
-            // 確保有 URL
+            // 格式: size, totalSize, count, parts, version, hashType, blockSize, hashes, url
+            // 看不懂就停止整次更新，不可略過：漏裝一個補丁會弄壞遊戲。
+            if (parts.Length < 9 || !parts[8].StartsWith("http://"))
+                throw UnreadablePatchLine(trimmedLine);
+
             var url = parts[8];
-            if (!url.StartsWith("http://")) continue;
 
             try
             {
                 // 從 URL 判斷 repository
                 // http://patch-dl.ffxiv.com.tw/game/ex1/... → ex1 → 1
                 // http://patch-dl.ffxiv.com.tw/game/0b90d03e/... → base → 0
-                int repo = 0;
-                if (url.Contains("/ex1/")) repo = 1;
-                else if (url.Contains("/ex2/")) repo = 2;
-                else if (url.Contains("/ex3/")) repo = 3;
-                else if (url.Contains("/ex4/")) repo = 4;
-                else if (url.Contains("/ex5/")) repo = 5;
+                var expansion = ExpansionInUrl.Match(url);
+                var repo = expansion.Success ? int.Parse(expansion.Groups[1].Value) : 0;
+                if (repo > 5)
+                    throw new FormatException();
 
                 var patch = new PatchInfo
                 {
@@ -265,20 +291,26 @@ public class GameUpdateService
                     Count = int.Parse(parts[2]),
                     Parts = int.Parse(parts[3]),
                     Version = parts[4],
+                    HashType = parts[5],
+                    // 讀不懂就當作沒提供：少驗一項，不可以因此漏掉這個補丁。
+                    BlockSize = long.TryParse(parts[6], out var blockSize) ? blockSize : 0,
                     Hash = parts[7], // SHA1 hashes (comma separated)
                     Url = url,
                     Repository = repo
                 };
                 patches.Add(patch);
             }
-            catch
+            catch (Exception ex) when (ex is FormatException or OverflowException)
             {
-                // 忽略解析錯誤
+                throw UnreadablePatchLine(trimmedLine);
             }
         }
 
         return patches;
     }
+
+    private static InvalidDataException UnreadablePatchLine(string line) =>
+        new($"補丁清單有看不懂的項目，已停止更新。請改用官方啟動器更新遊戲，或等啟動器新版。（{(line.Length > 160 ? line[..160] + "…" : line)}）");
 
     /// <summary>
     /// 下載並安裝更新
@@ -291,16 +323,29 @@ public class GameUpdateService
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         ErrorMessage = null;
 
+        using var updateLock = UpdateLock.TryAcquire(_patchDirectory.FullName);
+        if (updateLock == null)
+            return Block("另一個啟動器正在更新遊戲。請等它完成，或關閉那個啟動器後再按一次「開始更新」。");
+
+        patches = patches.Where(patch => !patch.Installed).ToList();
+
         try
         {
-            // Phase 1: 下載補丁
+            if (IsInstallationBusy(gamePath, "再按一次「開始更新」。"))
+                return false;
+
+            if (!HasEnoughDiskSpace(gamePath, patches))
+            {
+                State = UpdateState.Cancelled;
+                ReportStatus("更新已取消");
+                return false;
+            }
+
+            // Phase 1: 下載補丁。全部下載並驗證完才進入 Phase 2，下載失敗時遊戲檔案完全沒動過。
             State = UpdateState.Downloading;
             ReportStatus("開始下載補丁...");
 
-            if (!await DownloadPatchesAsync(patches, _cts.Token))
-            {
-                return false;
-            }
+            await DownloadPatchesAsync(patches, _cts.Token);
 
             // Phase 2: 安裝補丁
             State = UpdateState.Installing;
@@ -327,7 +372,7 @@ public class GameUpdateService
 
             return true;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
         {
             State = UpdateState.Cancelled;
             ReportStatus("更新已取消");
@@ -342,6 +387,74 @@ public class GameUpdateService
         }
     }
 
+    private bool Block(string message)
+    {
+        State = UpdateState.Blocked;
+        ErrorMessage = message;
+        ReportStatus(message);
+        return false;
+    }
+
+    private bool IsInstallationBusy(string gamePath, string whatNext)
+    {
+        var blockers = _findBlockers(gamePath);
+        if (blockers.Count == 0)
+            return false;
+
+        Block($"更新遊戲前請先關閉：{string.Join("、", blockers)}。關閉後{whatNext}");
+        return true;
+    }
+
+    /// <summary>補丁在快取目錄中的位置；檔名不像官方補丁時拒絕整次更新，不可略過（漏一個補丁會弄壞遊戲）。</summary>
+    internal string GetPatchPath(PatchInfo patch)
+    {
+        if (patch.Repository is < 0 or > 5 || !PatchFileName.IsMatch(patch.FileName))
+            throw new InvalidDataException($"補丁清單有不認得的檔名：{patch.FileName}");
+        return Path.Combine(_patchDirectory.FullName, patch.LocalPath);
+    }
+
+    private bool HasEnoughDiskSpace(string gamePath, List<PatchInfo> patches)
+    {
+        var missing = patches.Where(patch =>
+        {
+            var file = new FileInfo(GetPatchPath(patch));
+            return !file.Exists || file.Length != patch.Size;
+        }).Sum(patch => patch.Size);
+
+        var cacheFree = _getFreeSpace(_patchDirectory.FullName);
+        if (cacheFree < missing)
+            throw new IOException(
+                $"磁碟空間不足：補丁要下載 {FormatSize(missing)}，{DriveName(_patchDirectory.FullName)} 只剩 {FormatSize(cacheFree.Value)}。請清出空間後再更新");
+
+        // 實際會多占多少要裝了才知道（多半是覆蓋既有檔案），所以只提醒、不擋。
+        var sameDrive = DriveName(_patchDirectory.FullName) == DriveName(gamePath);
+        var gameFree = sameDrive ? cacheFree - missing : _getFreeSpace(gamePath);
+        var install = patches.Sum(patch => patch.Size);
+        if (gameFree >= install || gameFree == null || ConfirmLowDiskSpace == null)
+            return true;
+
+        return ConfirmLowDiskSpace(
+            $"磁碟空間可能不夠：補丁下載完後 {DriveName(gamePath)} 會剩 {FormatSize(gameFree.Value)}，安裝最多可能再用掉約 {FormatSize(install)}。\n\n" +
+            "安裝到一半空間用完，遊戲檔案會不完整。建議先清出空間再更新。\n\n仍要繼續嗎？");
+    }
+
+    private static string DriveName(string path) => (Path.GetPathRoot(Path.GetFullPath(path)) ?? "").ToUpperInvariant();
+
+    private static long? GetFreeSpace(string path)
+    {
+        try
+        {
+            return new DriveInfo(DriveName(path)).AvailableFreeSpace;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            // 網路資料夾等查不到剩餘空間的位置：不檢查。
+            return null;
+        }
+    }
+
+    private static string FormatSize(long bytes) => $"{bytes / 1073741824.0:0.##} GB";
+
     /// <summary>
     /// 取消更新
     /// </summary>
@@ -353,13 +466,14 @@ public class GameUpdateService
     /// <summary>
     /// 下載所有補丁
     /// </summary>
-    private async Task<bool> DownloadPatchesAsync(List<PatchInfo> patches, CancellationToken ct)
+    private async Task DownloadPatchesAsync(List<PatchInfo> patches, CancellationToken ct)
     {
         _patchDirectory.Create();
 
         var totalSize = patches.Sum(p => p.Size);
         _downloadedBytes = 0;
-        _downloadStopwatch.Restart();
+        _networkBytes = 0;
+        _downloadStopwatch.Reset();
         _lastSpeedUpdate = DateTime.Now;
 
         for (int i = 0; i < patches.Count; i++)
@@ -367,7 +481,7 @@ public class GameUpdateService
             ct.ThrowIfCancellationRequested();
 
             var patch = patches[i];
-            var patchFile = new FileInfo(Path.Combine(_patchDirectory.FullName, patch.LocalPath));
+            var patchPath = GetPatchPath(patch);
 
             ReportStatus($"下載 ({i + 1}/{patches.Count}): {patch.FileName}");
             ReportDetailedProgress(new UpdateDetailedProgress
@@ -380,120 +494,75 @@ public class GameUpdateService
             });
 
             // 檢查是否已下載
-            if (patchFile.Exists && patchFile.Length == patch.Size)
+            if (File.Exists(patchPath))
             {
-                ReportStatus($"已存在: {patch.FileName}");
-                _downloadedBytes += patch.Size;
-                ReportProgress((double)_downloadedBytes / totalSize * 100);
-                continue;
+                ReportStatus($"檢查已下載的 {patch.FileName}...");
+                var problem = await Task.Run(() => PatchVerifier.FindProblem(patch, patchPath, ct), ct);
+                if (problem == null)
+                {
+                    ReportStatus($"已存在: {patch.FileName}");
+                    _downloadedBytes += patch.Size;
+                    ReportProgress((double)_downloadedBytes / totalSize * 100);
+                    continue;
+                }
+
+                ReportStatus($"重新下載 {patch.FileName}：{problem}");
+                File.Delete(patchPath);
             }
 
-            // 下載補丁
-            patchFile.Directory?.Create();
-
-            var success = await DownloadWithRetryAsync(
-                patch.Url,
-                patchFile.FullName,
-                patch.Size,
-                totalSize,
-                ct);
-
-            if (!success)
-            {
-                ErrorMessage = $"下載失敗: {patch.FileName}";
-                return false;
-            }
-
-            // 驗證大小
-            patchFile.Refresh();
-            if (patchFile.Length != patch.Size)
-            {
-                ErrorMessage = $"檔案大小不符: {patch.FileName}";
-                patchFile.Delete();
-                return false;
-            }
+            await DownloadPatchAsync(patch, patchPath, totalSize, ct);
         }
-
-        _downloadStopwatch.Stop();
-        return true;
     }
 
     /// <summary>
-    /// 帶重試的下載
+    /// 下載單一補丁並驗證，失敗會重試。<paramref name="destinationPath"/> 只會出現驗證過的完整檔案。
     /// </summary>
-    private async Task<bool> DownloadWithRetryAsync(
-        string url,
-        string destinationPath,
-        long expectedSize,
-        long totalSize,
-        CancellationToken ct)
+    private async Task DownloadPatchAsync(PatchInfo patch, string destinationPath, long totalSize, CancellationToken ct)
     {
-        for (int retry = 0; retry < MAX_RETRY_COUNT; retry++)
+        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+        var partPath = destinationPath + ".part";
+
+        for (var attempt = 1; ; attempt++)
         {
+            var received = 0L;
             try
             {
-                await DownloadFileAsync(url, destinationPath, expectedSize, totalSize, ct);
-                return true;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                ReportStatus($"下載錯誤 (重試 {retry + 1}/{MAX_RETRY_COUNT}): {ex.Message}");
-
-                if (retry < MAX_RETRY_COUNT - 1)
+                _downloadStopwatch.Start();
+                await VerifiedDownload.DownloadAsync(_httpClient, patch.Url, partPath, (read, _) =>
                 {
-                    await Task.Delay(RETRY_DELAY_MS * (retry + 1), ct);
-                }
+                    received += read;
+                    _downloadedBytes += read;
+                    _networkBytes += read;
+                    ReportProgress((double)_downloadedBytes / totalSize * 100);
+
+                    // 更新速度 (每 500ms)
+                    if ((DateTime.Now - _lastSpeedUpdate).TotalMilliseconds > 500)
+                        UpdateSpeed(totalSize);
+                }, ct: ct);
+                _downloadStopwatch.Stop();
+
+                ReportStatus(PatchVerifier.CanVerify(patch)
+                    ? $"驗證 {patch.FileName}..."
+                    : $"{patch.FileName} 沒有可用的校驗資訊，只核對大小");
+                if (await Task.Run(() => PatchVerifier.FindProblem(patch, partPath, ct), ct) is { } problem)
+                    throw new InvalidDataException(problem);
+
+                File.Move(partPath, destinationPath, overwrite: true);
+                return;
             }
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// 下載單一檔案
-    /// </summary>
-    private async Task DownloadFileAsync(
-        string url,
-        string destinationPath,
-        long expectedSize,
-        long totalSize,
-        CancellationToken ct)
-    {
-        using var response = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-        response.EnsureSuccessStatusCode();
-
-        var contentLength = response.Content.Headers.ContentLength ?? expectedSize;
-
-        using var contentStream = await response.Content.ReadAsStreamAsync(ct);
-        using var fileStream = new FileStream(
-            destinationPath,
-            FileMode.Create,
-            FileAccess.Write,
-            FileShare.None,
-            81920,
-            true);
-
-        var buffer = new byte[81920];
-        int bytesRead;
-        long fileDownloaded = 0;
-
-        while ((bytesRead = await contentStream.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
-        {
-            await fileStream.WriteAsync(buffer, 0, bytesRead, ct);
-            fileDownloaded += bytesRead;
-            _downloadedBytes += bytesRead;
-
-            // 更新進度
-            ReportProgress((double)_downloadedBytes / totalSize * 100);
-
-            // 更新速度 (每 500ms)
-            if ((DateTime.Now - _lastSpeedUpdate).TotalMilliseconds > 500)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                UpdateSpeed(totalSize);
+                _downloadedBytes -= received;
+                if (attempt >= MAX_RETRY_COUNT)
+                    throw new IOException($"下載 {patch.FileName} 失敗（已試 {attempt} 次）：{ex.Message}", ex);
+
+                ReportStatus($"下載錯誤 (重試 {attempt}/{MAX_RETRY_COUNT - 1}): {ex.Message}");
+                await Task.Delay(_retryDelay * attempt, ct);
+            }
+            finally
+            {
+                _downloadStopwatch.Stop();
+                VerifiedDownload.TryDeleteFile(partPath);
             }
         }
     }
@@ -506,7 +575,7 @@ public class GameUpdateService
         var elapsed = _downloadStopwatch.Elapsed.TotalSeconds;
         if (elapsed > 0)
         {
-            var bytesPerSecond = _downloadedBytes / elapsed;
+            var bytesPerSecond = _networkBytes / elapsed;
             var remainingBytes = totalSize - _downloadedBytes;
             var remainingSeconds = remainingBytes / bytesPerSecond;
 
@@ -536,7 +605,7 @@ public class GameUpdateService
             ct.ThrowIfCancellationRequested();
 
             var patch = patches[i];
-            var patchFile = new FileInfo(Path.Combine(_patchDirectory.FullName, patch.LocalPath));
+            var patchFile = new FileInfo(GetPatchPath(patch));
 
             ReportStatus($"安裝 ({i + 1}/{patches.Count}): {patch.FileName}");
             ReportProgress((double)i / patches.Count * 100);
@@ -546,6 +615,10 @@ public class GameUpdateService
                 ErrorMessage = $"補丁檔案不存在: {patch.FileName}";
                 return false;
             }
+
+            // 下載可能花很久，期間使用者可能已經開了遊戲。
+            if (IsInstallationBusy(gamePath, $"再按一次「開始更新」，會從第 {i + 1}/{patches.Count} 個補丁繼續，不用重新下載。"))
+                return false;
 
             try
             {
@@ -557,9 +630,9 @@ public class GameUpdateService
 
                 // 更新版本檔案
                 UpdateVersionFile(gamePath, patch);
-
+                patch.Installed = true;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 ErrorMessage = $"安裝補丁失敗 ({patch.FileName}): {ex.Message}";
                 return false;
@@ -591,7 +664,8 @@ public class GameUpdateService
             Directory.CreateDirectory(dir);
         }
 
-        File.WriteAllText(verFilePath, patch.Version);
+        // 版本檔寫到一半斷電，遊戲與啟動器都會認不得版本。
+        VerifiedDownload.WriteTextAtomically(verFilePath, patch.Version);
     }
 
     private void ReportStatus(string status)

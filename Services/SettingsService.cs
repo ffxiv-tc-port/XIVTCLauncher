@@ -26,6 +26,8 @@ public class SettingsService
         _settingsPath = Path.Combine(appFolder, "settings.json");
     }
 
+    internal SettingsService(string settingsPath) => _settingsPath = settingsPath;
+
     public LauncherSettings Load()
     {
         if (!File.Exists(_settingsPath))
@@ -132,16 +134,36 @@ public class SettingsService
         _profileService.NormalizeBindings(settings);
 
         var json = JsonSerializer.Serialize(settings, JsonOptions);
-        var temporaryPath = $"{_settingsPath}.tmp";
+        var temporaryPath = $"{_settingsPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         var backupPath = $"{_settingsPath}.bak";
 
-        File.WriteAllText(temporaryPath, json);
-
-        if (File.Exists(_settingsPath))
+        try
         {
-            File.Copy(_settingsPath, backupPath, overwrite: true);
-        }
+            File.WriteAllText(temporaryPath, json);
 
-        File.Move(temporaryPath, _settingsPath, overwrite: true);
+            // Another launcher window may be saving or reading the same files right now.
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    if (File.Exists(_settingsPath))
+                        File.Copy(_settingsPath, backupPath, overwrite: true);
+
+                    File.Move(temporaryPath, _settingsPath, overwrite: true);
+                    return;
+                }
+                catch (Exception ex) when (attempt < 20 && ex is IOException or UnauthorizedAccessException)
+                {
+                    Thread.Sleep(25);
+                }
+            }
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                try { File.Delete(temporaryPath); } catch { }
+            }
+        }
     }
 }

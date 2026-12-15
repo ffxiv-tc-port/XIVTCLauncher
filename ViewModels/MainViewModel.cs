@@ -97,7 +97,7 @@ public partial class MainViewModel : ObservableObject
     /// <summary>
     /// Application version from assembly.
     /// </summary>
-    public string AppVersion => $"v{Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0"}";
+    public string AppVersion => $"v{Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "1.0.0.0"}";
 
     partial void OnSelectedAccountChanged(Account? value)
     {
@@ -115,7 +115,11 @@ public partial class MainViewModel : ObservableObject
         _dalamudService = new DalamudService();
         _accountService = new AccountService();
         _profileService = new ProfileService();
-        _gameUpdateService = new GameUpdateService();
+        _gameUpdateService = new GameUpdateService
+        {
+            ConfirmLowDiskSpace = message => MessageBox.Show(
+                message, "磁碟空間", MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes
+        };
         _launcherUpdateService = new LauncherUpdateService();
         _settings = _settingsService.Load();
 
@@ -123,7 +127,7 @@ public partial class MainViewModel : ObservableObject
         RefreshAccounts();
 
         // Subscribe to Dalamud status updates
-        _dalamudService.StatusChanged += status => StatusMessage = status;
+        _dalamudService.StatusChanged += status => RunOnUi(() => StatusMessage = status);
 
         // Subscribe to game update service events
         _gameUpdateService.StatusChanged += status =>
@@ -145,6 +149,37 @@ public partial class MainViewModel : ObservableObject
 
         // 啟動時自動檢查更新
         _ = CheckUpdateOnStartupAsync();
+    }
+
+    /// <summary>
+    /// 遊戲已啟動、Dalamud 還沒注入完。這段期間結束啟動器＝遊戲不會有 Dalamud。
+    /// </summary>
+    public bool IsInjecting { get; private set; }
+
+    // 用 BeginInvoke 排隊：狀態依序顯示，且排在 await 之後的畫面更新之前。
+    private static void RunOnUi(Action action)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.CheckAccess())
+            action();
+        else
+            dispatcher.BeginInvoke(action);
+    }
+
+    private bool RefuseWhileInjecting()
+    {
+        if (IsInjecting)
+            StatusMessage = "Dalamud 正在注入，請等注入完成再操作";
+        return IsInjecting;
+    }
+
+    // 啟動器自我更新會結束自己；注入或更新遊戲途中不能做。
+    private bool RefuseLauncherUpdateWhileBusy()
+    {
+        var busy = IsInjecting || StartUpdateCommand.IsRunning;
+        if (busy)
+            LauncherDownloadInfo = StatusMessage = "請等遊戲更新或 Dalamud 注入完成，再更新啟動器";
+        return busy;
     }
 
     /// <summary>
@@ -240,7 +275,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task UpdateLauncherAsync()
     {
-        if (IsDownloadingLauncherUpdate)
+        if (IsDownloadingLauncherUpdate || RefuseLauncherUpdateWhileBusy())
             return;
 
         IsDownloadingLauncherUpdate = true;
@@ -249,6 +284,9 @@ public partial class MainViewModel : ObservableObject
         try
         {
             var updateDir = await _launcherUpdateService.DownloadUpdateAsync();
+
+            if (!string.IsNullOrEmpty(updateDir) && RefuseLauncherUpdateWhileBusy())
+                return;
 
             if (!string.IsNullOrEmpty(updateDir))
             {
@@ -324,7 +362,7 @@ public partial class MainViewModel : ObservableObject
             if (!string.IsNullOrEmpty(result.ErrorMessage))
             {
                 StatusMessage = $"無法確認遊戲版本：{result.ErrorMessage}";
-                CanLogin = result.LocalVersions.ContainsKey(0);
+                CanLogin = result.LocalVersions.ContainsKey(0) && !result.NeedsUpdate;
                 if (result.PatchServerCheckFailed && !skipPatchServerCheck)
                 {
                     StatusMessage = "Patch Server 檢查失敗，正在確認遊戲大廳連線…";
@@ -407,6 +445,15 @@ public partial class MainViewModel : ObservableObject
                 IsUpdating = false;
                 await CheckForUpdatesAsync();
             }
+            else if (_gameUpdateService.State == GameUpdateService.UpdateState.Blocked)
+            {
+                StatusMessage = _gameUpdateService.ErrorMessage ?? string.Empty;
+                MessageBox.Show(StatusMessage, "暫時不能更新遊戲", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            else if (_gameUpdateService.State == GameUpdateService.UpdateState.Cancelled)
+            {
+                StatusMessage = "更新已取消";
+            }
             else
             {
                 StatusMessage = $"更新失敗: {_gameUpdateService.ErrorMessage}";
@@ -445,7 +492,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task LoginAsync()
     {
-        if (IsUpdating || IsCheckingUpdate || IsLoggingIn) return;
+        if (IsUpdating || IsCheckingUpdate || IsLoggingIn || RefuseWhileInjecting()) return;
         if (CanSkipPatchOnce && !_skipPatchForThisLogin && !_settings.SkipPatchServerCheck) return;
         var skipPatchForLogin = _skipPatchForThisLogin || _settings.SkipPatchServerCheck;
         if (string.IsNullOrWhiteSpace(_settings.GamePath))
@@ -506,7 +553,7 @@ public partial class MainViewModel : ObservableObject
                 {
                     try
                     {
-                        _dalamudService.PrepareExistingDalamud();
+                        await Task.Run(_dalamudService.PrepareExistingDalamud);
                     }
                     catch (Exception fallbackException)
                     {
@@ -586,9 +633,9 @@ public partial class MainViewModel : ObservableObject
             {
                 if (useDalamudForThisLaunch && _dalamudService.State == DalamudService.DalamudState.Ready)
                 {
-                    LaunchGameWithDalamud(webLoginWindow.SessionId, launchAccount);
+                    await LaunchGameWithDalamudAsync(webLoginWindow.SessionId, launchAccount);
                     // Don't close launcher immediately - let user see injection status
-                    StatusMessage += "\n\n現在可以關閉啟動器了。";
+                    StatusMessage += "\n\n現在可以關閉啟動器了。" + DalamudNotice;
                 }
                 else
                 {
@@ -608,7 +655,7 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private void LaunchGameWithDalamud(string sessionId, Account? account = null)
+    private async Task LaunchGameWithDalamudAsync(string sessionId, Account? account = null)
     {
         var gameExePath = System.IO.Path.Combine(_settings.GamePath, "game", "ffxiv_dx11.exe");
         var gameVersion = _loginService.GetGameVersion(_settings.GamePath);
@@ -646,12 +693,20 @@ public partial class MainViewModel : ObservableObject
             }
         }
 
-        _dalamudService.LaunchGameWithDalamud(
-            gameExePath,
-            gameArgs,
-            gameVersion,
-            _settings.DalamudInjectionDelay,
-            _profileService.ResolvePaths(_settings, account));
+        IsInjecting = true;
+        try
+        {
+            await _dalamudService.LaunchGameWithDalamudAsync(
+                gameExePath,
+                gameArgs,
+                gameVersion,
+                _settings.DalamudInjectionDelay,
+                _profileService.ResolvePaths(_settings, account));
+        }
+        finally
+        {
+            IsInjecting = false;
+        }
     }
 
     [RelayCommand]
@@ -675,6 +730,8 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task TestInjectAsync()
     {
+        if (RefuseWhileInjecting()) return;
+
         if (string.IsNullOrWhiteSpace(_settings.GamePath))
         {
             StatusMessage = "請先在設定中指定遊戲路徑";
@@ -720,8 +777,8 @@ public partial class MainViewModel : ObservableObject
         {
             // Use a fake session ID - game will launch but disconnect at lobby
             var fakeSessionId = "TEST_SESSION_FOR_DALAMUD_INJECT";
-            LaunchGameWithDalamud(fakeSessionId, SelectedAccount);
-            StatusMessage = "已使用 Dalamud 啟動遊戲！\n\n注意：使用測試 Session - 將會在大廳斷線。\n這僅用於測試 Dalamud 注入。";
+            await LaunchGameWithDalamudAsync(fakeSessionId, SelectedAccount);
+            StatusMessage = "已使用 Dalamud 啟動遊戲！\n\n注意：使用測試 Session - 將會在大廳斷線。\n這僅用於測試 Dalamud 注入。" + DalamudNotice;
         }
         catch (Exception ex)
         {
@@ -729,12 +786,16 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    private string DalamudNotice => _dalamudService.Notice is { } notice ? $"\n\n{notice}" : "";
+
     /// <summary>
     /// 手動注入 Dalamud 到已運行的遊戲進程
     /// </summary>
     [RelayCommand]
     private async Task ManualInjectAsync()
     {
+        if (RefuseWhileInjecting()) return;
+
         if (!_settings.EnableDalamud)
         {
             StatusMessage = "Dalamud 未啟用。請先在設定中啟用。";
@@ -768,7 +829,7 @@ public partial class MainViewModel : ObservableObject
 
             var message = $"找到 {gameProcesses.Length} 個 FFXIV 進程：\n\n" +
                          string.Join("\n", processInfoList) +
-                         "\n\n將注入第一個進程 (PID: {gameProcesses[0].Id})。\n確定繼續嗎？";
+                         $"\n\n將注入第一個進程 (PID: {gameProcesses[0].Id})。\n確定繼續嗎？";
 
             var result = MessageBox.Show(
                 message,
@@ -812,16 +873,28 @@ public partial class MainViewModel : ObservableObject
             return;
         }
 
+        // 準備期間可能已經從「登入」開始了另一次注入
+        if (RefuseWhileInjecting()) return;
+
         // 執行注入
         StatusMessage = $"正在注入 Dalamud 到進程 {targetPid}...";
 
         try
         {
-            var injectorOutput = await _dalamudService.InjectToProcessAsync(
-                targetPid,
-                _settings.DalamudInjectionDelay,
-                _profileService.ResolvePaths(_settings, SelectedAccount));
-            StatusMessage = $"Dalamud 注入指令已執行 (PID: {targetPid})";
+            string injectorOutput;
+            IsInjecting = true;
+            try
+            {
+                injectorOutput = await _dalamudService.InjectToProcessAsync(
+                    targetPid,
+                    _settings.DalamudInjectionDelay,
+                    _profileService.ResolvePaths(_settings, SelectedAccount));
+            }
+            finally
+            {
+                IsInjecting = false;
+            }
+            StatusMessage = $"Dalamud 注入指令已執行 (PID: {targetPid})" + DalamudNotice;
 
             // 顯示詳細輸出以便診斷
             var outputInfo = string.IsNullOrWhiteSpace(injectorOutput)

@@ -54,8 +54,8 @@ public class LoginBridge
             // Step 1: launcherLogin - get token
             var payload = new
             {
-                email = ToHex(email),
-                password = ToHex(password),
+                email = LoginService.ToHex(email),
+                password = LoginService.ToHex(password),
                 code = otp ?? "",
                 token = recaptchaToken
             };
@@ -172,11 +172,6 @@ public class LoginBridge
         }
         return versions;
     }
-
-    private static string ToHex(string str)
-    {
-        return string.Concat(str.Select(c => ((int)c).ToString("x2")));
-    }
 }
 
 public partial class WebLoginWindow : Window
@@ -247,14 +242,8 @@ public partial class WebLoginWindow : Window
                     // Auto-fill saved credentials
                     if (!string.IsNullOrEmpty(_savedEmail))
                     {
-                        var escapedEmail = _savedEmail.Replace("'", "\\'");
-                        var escapedPassword = _savedPassword?.Replace("'", "\\'") ?? "";
-                        var script = $@"
-                            document.getElementById('email').value = '{escapedEmail}';
-                            document.getElementById('password').value = '{escapedPassword}';
-                            document.getElementById('rememberMe').checked = true;
-                        ";
-                        await WebView.CoreWebView2.ExecuteScriptAsync(script);
+                        await WebView.CoreWebView2.ExecuteScriptAsync(
+                            BuildFillCredentialsScript(_savedEmail, _savedPassword));
                         StatusText.Text = "已載入帳號資料 - 請登入";
                     }
 
@@ -285,6 +274,13 @@ public partial class WebLoginWindow : Window
                 "錯誤", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
+
+    // 預設的 JSON 編碼器會跳脫引號、反斜線、換行、角括號與非 ASCII 字元，輸出就是合法的 JavaScript 字串。
+    internal static string BuildFillCredentialsScript(string email, string? password) => $@"
+        document.getElementById('email').value = {JsonSerializer.Serialize(email)};
+        document.getElementById('password').value = {JsonSerializer.Serialize(password ?? "")};
+        document.getElementById('rememberMe').checked = true;
+    ";
 
     private void CoreWebView2_WebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
     {

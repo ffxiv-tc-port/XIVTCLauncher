@@ -87,7 +87,7 @@ public class LoginService
         return "";
     }
 
-    private static string ToHex(string input)
+    internal static string ToHex(string input)
     {
         return Convert.ToHexString(Encoding.UTF8.GetBytes(input)).ToLowerInvariant();
     }

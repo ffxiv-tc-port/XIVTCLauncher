@@ -41,14 +41,29 @@ public class PatchInfo
     public int Repository { get; set; }
 
     /// <summary>
-    /// CRC32 校驗碼
+    /// 逗號分隔的雜湊，檔案每 <see cref="BlockSize"/> 位元組一個
     /// </summary>
     public string Hash { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 雜湊種類 (台服為 "sha1")；空字串＝清單沒有提供
+    /// </summary>
+    public string HashType { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 每個雜湊涵蓋的位元組數；0＝清單沒有提供
+    /// </summary>
+    public long BlockSize { get; set; }
 
     /// <summary>
     /// 下載 URL
     /// </summary>
     public string Url { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 這次執行期間已經安裝過；中途停下後再按更新時會略過。
+    /// </summary>
+    public bool Installed { get; set; }
 
     /// <summary>
     /// 取得 Repository 名稱 (ex0, ex1, ...)

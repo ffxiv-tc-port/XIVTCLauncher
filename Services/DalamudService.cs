@@ -3,6 +3,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using FFXIVSimpleLauncher.Dalamud;
@@ -12,7 +13,7 @@ namespace FFXIVSimpleLauncher.Services;
 
 /// <summary>
 /// Dalamud service supporting both auto-download and local path modes.
-/// Downloads Dalamud from yanmucorp/Dalamud and assets from yanmucorp/DalamudAssets.
+/// Downloads Dalamud from ffxiv-tc-port/Dalamud and assets from yanmucorp/DalamudAssets.
 /// </summary>
 public class DalamudService
 {
@@ -27,7 +28,11 @@ public class DalamudService
     private readonly DotNetRuntimeManager _runtimeManager;
     private readonly DalamudDownloader _dalamudDownloader;
 
+    private readonly Func<TimeSpan, HttpClient> _createClient;
+    private readonly TimeSpan _assetRetryDelay;
+
     private FileInfo? _runner;
+    private string? _assetNotice;
     private DirectoryInfo? _currentAssetDirectory;
 
     public enum DalamudState
@@ -43,6 +48,23 @@ public class DalamudService
 
     public DalamudState State { get; private set; } = DalamudState.NotReady;
     public string? ErrorMessage { get; private set; }
+
+    /// <summary>
+    /// What was postponed by the last preparation and why; null when everything is up to date.
+    /// </summary>
+    public string? Notice
+    {
+        get
+        {
+            var notices = new[]
+            {
+                SourceMode == DalamudSourceMode.AutoDownload ? _dalamudDownloader.UpdateNotice : null,
+                _assetNotice
+            }.Where(notice => notice != null).ToList();
+            return notices.Count > 0 ? string.Join("\n", notices) : null;
+        }
+    }
+
     public event Action<string>? StatusChanged;
     public event Action<double>? ProgressChanged;
 
@@ -74,8 +96,11 @@ public class DalamudService
     {
     }
 
-    internal DalamudService(string baseDirectory)
+    internal DalamudService(
+        string baseDirectory, Func<TimeSpan, HttpClient>? createClient = null, TimeSpan? assetRetryDelay = null)
     {
+        _createClient = createClient ?? (timeout => DownloadHttpClientFactory.Create(timeout));
+        _assetRetryDelay = assetRetryDelay ?? TimeSpan.FromSeconds(1);
         _baseDirectory = new DirectoryInfo(baseDirectory);
         _configDirectory = new DirectoryInfo(Path.Combine(baseDirectory, "Config"));
         _runtimeDirectory = new DirectoryInfo(Path.Combine(baseDirectory, "Runtime"));
@@ -128,7 +153,7 @@ public class DalamudService
     /// </summary>
     public async Task EnsureDalamudAsync()
     {
-        if (State == DalamudState.Ready)
+        if (State == DalamudState.Ready && Notice == null)
             return;
 
         State = DalamudState.Checking;
@@ -201,9 +226,10 @@ public class DalamudService
         ReportStatus("Dalamud 驗證通過");
     }
 
-    private async Task EnsureAssetsAsync()
+    internal async Task EnsureAssetsAsync()
     {
-        using var client = DownloadHttpClientFactory.Create(TimeSpan.FromMinutes(5));
+        _assetNotice = null;
+        using var client = _createClient(TimeSpan.FromMinutes(5));
         client.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true };
 
         ReportStatus("取得資源資訊...");
@@ -214,113 +240,200 @@ public class DalamudService
             throw new Exception("無法解析資源資訊");
 
         var localVerFile = Path.Combine(_assetDirectory.FullName, "asset.ver");
-        var localVer = File.Exists(localVerFile) ? int.Parse(File.ReadAllText(localVerFile)) : 0;
-
         var currentDir = new DirectoryInfo(Path.Combine(_assetDirectory.FullName, assetInfo.Version.ToString()));
 
-        if (localVer >= assetInfo.Version && currentDir.Exists)
-        {
-            _currentAssetDirectory = currentDir;
-            ReportStatus("資源已是最新");
+        if (UseCompletedAssets(assetInfo, localVerFile, currentDir))
             return;
-        }
+
+        using var updateLock = await UpdateLock.AcquireAsync(_baseDirectory.FullName, TimeSpan.FromMinutes(3), ReportStatus);
+        if (UseCompletedAssets(assetInfo, localVerFile, currentDir))
+            return;
 
         State = DalamudState.DownloadingAssets;
         ReportStatus("下載資源...");
-
-        if (currentDir.Exists)
-            currentDir.Delete(true);
         currentDir.Create();
 
         if (!string.IsNullOrEmpty(assetInfo.PackageUrl))
         {
-            var tempFile = Path.GetTempFileName();
-            try
-            {
-                await DownloadFileAsync(assetInfo.PackageUrl, tempFile);
-                ReportStatus("解壓資源...");
-                ZipFile.ExtractToDirectory(tempFile, currentDir.FullName);
-            }
-            finally
-            {
-                if (File.Exists(tempFile))
-                    File.Delete(tempFile);
-            }
+            await InstallAssetPackageAsync(client, assetInfo.PackageUrl, currentDir.FullName);
         }
         else if (assetInfo.Assets != null && assetInfo.Assets.Count > 0)
         {
-            var totalAssets = assetInfo.Assets.Count;
-            var downloadedAssets = 0;
-
-            foreach (var asset in assetInfo.Assets)
+            var failed = await DownloadAssetsAsync(client, assetInfo.Assets, currentDir.FullName);
+            if (failed.Count > 0)
             {
-                var assetPath = Path.Combine(currentDir.FullName, asset.FileName);
-                var assetDir = Path.GetDirectoryName(assetPath);
-                if (!string.IsNullOrEmpty(assetDir))
-                    Directory.CreateDirectory(assetDir);
-
-                ReportStatus($"下載: {asset.FileName}");
-
-                try
-                {
-                    await DownloadFileAsync(asset.Url, assetPath);
-                }
-                catch (Exception ex)
-                {
-                    ReportStatus($"警告: 無法下載 {asset.FileName}: {ex.Message}");
-                }
-
-                downloadedAssets++;
-                ReportProgress((double)downloadedAssets / totalAssets * 100);
+                // 不寫 asset.ver：下次啟動只會補抓缺的檔案。
+                var previousDir = new DirectoryInfo(
+                    Path.Combine(_assetDirectory.FullName, ReadAssetVersion(localVerFile).ToString()));
+                var keepPrevious = previousDir.Exists && previousDir.Name != currentDir.Name;
+                _currentAssetDirectory = keepPrevious ? previousDir : currentDir;
+                _assetNotice = $"有 {failed.Count} 個 Dalamud 資源檔沒有下載成功（{string.Join("、", failed.Take(3))}），" +
+                    (keepPrevious ? "這次先沿用舊版資源；" : "遊戲內部分字型或圖示可能缺少；") + "下次啟動會再補抓。";
+                ReportStatus(_assetNotice);
+                return;
             }
         }
 
-        File.WriteAllText(localVerFile, assetInfo.Version.ToString());
+        VerifiedDownload.WriteTextAtomically(localVerFile, assetInfo.Version.ToString());
         _currentAssetDirectory = currentDir;
 
         // Create dev directory
-        var devDir = new DirectoryInfo(Path.Combine(_assetDirectory.FullName, "dev"));
-        if (devDir.Exists)
-            devDir.Delete(true);
-        CopyDirectory(currentDir.FullName, devDir.FullName);
-
-        // Cleanup old versions
-        foreach (var dir in _assetDirectory.GetDirectories())
+        try
         {
-            if (dir.Name != assetInfo.Version.ToString() && dir.Name != "dev")
-            {
-                try { dir.Delete(true); } catch { }
-            }
+            var devDir = new DirectoryInfo(Path.Combine(_assetDirectory.FullName, "dev"));
+            if (devDir.Exists)
+                devDir.Delete(true);
+            CopyDirectory(currentDir.FullName, devDir.FullName);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // dev 只是備援；本體已經完整。
+            ReportStatus($"警告: 無法更新備用資源: {ex.Message}");
         }
 
+        CleanUpOldAssets(currentDir.Name);
         ReportStatus("資源準備就緒");
     }
 
-    private async Task DownloadFileAsync(string url, string destinationPath)
+    private static int ReadAssetVersion(string versionFile) =>
+        File.Exists(versionFile) && int.TryParse(File.ReadAllText(versionFile).Trim(), out var version) ? version : 0;
+
+    private bool UseCompletedAssets(AssetInfo assetInfo, string versionFile, DirectoryInfo directory)
     {
-        using var client = DownloadHttpClientFactory.Create(TimeSpan.FromMinutes(30));
+        directory.Refresh();
+        if (ReadAssetVersion(versionFile) < assetInfo.Version || !directory.Exists)
+            return false;
 
-        using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
-        response.EnsureSuccessStatusCode();
+        // 舊版啟動器在檔案下載失敗時也會寫完成標記，所以還要看檔案在不在。
+        if (string.IsNullOrEmpty(assetInfo.PackageUrl) &&
+            assetInfo.Assets?.Any(asset => !File.Exists(Path.Combine(directory.FullName, asset.FileName))) == true)
+            return false;
 
-        var totalBytes = response.Content.Headers.ContentLength ?? -1;
-        var downloadedBytes = 0L;
+        _currentAssetDirectory = directory;
+        ReportStatus("資源已是最新");
+        return true;
+    }
 
-        using var contentStream = await response.Content.ReadAsStreamAsync();
-        using var fileStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
-
-        var buffer = new byte[8192];
-        int bytesRead;
-
-        while ((bytesRead = await contentStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+    private async Task InstallAssetPackageAsync(HttpClient client, string url, string directory)
+    {
+        var package = directory + ".part";
+        var staging = directory + ".new";
+        try
         {
-            await fileStream.WriteAsync(buffer, 0, bytesRead);
-            downloadedBytes += bytesRead;
+            await VerifiedDownload.DownloadAsync(client, url, package);
+            ReportStatus("解壓資源...");
+            if (Directory.Exists(staging))
+                Directory.Delete(staging, true);
+            ZipFile.ExtractToDirectory(package, staging);
+            Directory.Delete(directory, true);
+            Directory.Move(staging, directory);
+        }
+        finally
+        {
+            VerifiedDownload.TryDeleteFile(package);
+            VerifiedDownload.TryDeleteDirectory(staging);
+        }
+    }
 
-            if (totalBytes > 0)
+    /// <returns>Names of the files that are still missing or wrong.</returns>
+    private async Task<List<string>> DownloadAssetsAsync(HttpClient client, List<AssetEntry> assets, string directory)
+    {
+        var failed = new List<string>();
+        var failedInARow = 0;
+
+        for (var i = 0; i < assets.Count; i++)
+        {
+            var asset = assets[i];
+            // 連續失敗多半是網路不通，不必把剩下的檔案逐一等到逾時。
+            if (failedInARow >= 3)
             {
-                ReportProgress((double)downloadedBytes / totalBytes * 100);
+                failed.Add(asset.FileName);
+                continue;
             }
+
+            ReportStatus($"下載: {asset.FileName}");
+            try
+            {
+                await DownloadAssetAsync(client, asset, VerifiedDownload.ResolveInside(directory, asset.FileName));
+                failedInARow = 0;
+            }
+            catch (Exception ex)
+            {
+                failed.Add(asset.FileName);
+                failedInARow++;
+                ReportStatus($"警告: 無法下載 {asset.FileName}: {ex.Message}");
+            }
+
+            ReportProgress((double)(i + 1) / assets.Count * 100);
+        }
+
+        return failed;
+    }
+
+    private async Task DownloadAssetAsync(HttpClient client, AssetEntry asset, string path)
+    {
+        const int attempts = 3;
+        var expected = asset.Hash?.Trim();
+        if (File.Exists(path) && !string.IsNullOrEmpty(expected) && await HashAssetAsync(path) is { } existing &&
+            existing.Equals(expected, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var partPath = path + ".part";
+        string? previousHash = null;
+        try
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    var mediaType = await VerifiedDownload.DownloadAsync(client, asset.Url, partPath);
+                    var actual = await HashAssetAsync(partPath);
+                    var matches = string.IsNullOrEmpty(expected) ||
+                        actual.Equals(expected, StringComparison.OrdinalIgnoreCase);
+
+                    // 來源兩次都給出同一份完整檔案＝清單的雜湊過期（鏡像站的字型更新過），不是下載壞掉。
+                    var listIsStale = !matches && actual == previousHash && mediaType != "text/html";
+                    if (listIsStale)
+                        ReportStatus($"{asset.FileName} 和資源清單的雜湊不同，但來源內容一致，照常使用");
+                    if (matches || listIsStale)
+                    {
+                        File.Move(partPath, path, overwrite: true);
+                        return;
+                    }
+
+                    previousHash = actual;
+                    throw new InvalidDataException("檔案內容和資源清單的 SHA-1 不符");
+                }
+                catch (Exception ex) when (attempt < attempts)
+                {
+                    ReportStatus($"{asset.FileName} 下載失敗，重試 ({attempt}/{attempts - 1}): {ex.Message}");
+                    await Task.Delay(_assetRetryDelay * attempt);
+                }
+            }
+        }
+        finally
+        {
+            VerifiedDownload.TryDeleteFile(partPath);
+        }
+    }
+
+    private static Task<string> HashAssetAsync(string path) =>
+        Task.Run(() => VerifiedDownload.HashFile(path, HashAlgorithmName.SHA1));
+
+    // 只清我們自己建的版本目錄；「local」是使用者放自訂資源的地方。執行中的遊戲可能還在讀舊版，留到下次。
+    private void CleanUpOldAssets(string currentVersion)
+    {
+        var games = Process.GetProcessesByName("ffxiv_dx11");
+        foreach (var game in games)
+            game.Dispose();
+        if (games.Length > 0)
+            return;
+
+        foreach (var dir in _assetDirectory.GetDirectories())
+        {
+            if (dir.Name != currentVersion && int.TryParse(dir.Name, out _))
+                VerifiedDownload.TryDeleteDirectory(dir.FullName);
         }
     }
 
@@ -361,9 +474,17 @@ public class DalamudService
     }
 
     /// <summary>
-    /// Launch game and inject Dalamud.
+    /// Launch game and inject Dalamud on a worker thread; the whole sequence blocks for up to two minutes.
     /// </summary>
-    public Process? LaunchGameWithDalamud(
+    public Task<Process?> LaunchGameWithDalamudAsync(
+        string gameExePath,
+        string gameArgs,
+        string gameVersion,
+        int injectionDelay = 0,
+        DalamudProfilePaths? profilePaths = null) =>
+        Task.Run(() => LaunchGameWithDalamud(gameExePath, gameArgs, gameVersion, injectionDelay, profilePaths));
+
+    private Process? LaunchGameWithDalamud(
         string gameExePath,
         string gameArgs,
         string gameVersion,
@@ -440,15 +561,13 @@ public class DalamudService
             gameProcess.Refresh();
         }
 
-        if (gameProcess.HasExited)
-        {
-            throw new Exception("遊戲在注入完成前退出");
-        }
+        ThrowIfGameExited(gameProcess);
 
         // Additional wait after window appears
         var additionalWait = Math.Max(injectionDelay, 3000);
         ReportStatus($"視窗已出現。等待 {additionalWait / 1000} 秒後注入...");
         Thread.Sleep(additionalWait);
+        ThrowIfGameExited(gameProcess);
 
         // Inject Dalamud
         ReportStatus("注入 Dalamud...");
@@ -480,6 +599,32 @@ public class DalamudService
 
         return gameProcess;
     }
+
+    private static void ThrowIfGameExited(Process gameProcess)
+    {
+        if (gameProcess.HasExited)
+            throw new Exception($"遊戲在注入完成前退出（{FormatExitCode(gameProcess.ExitCode)}）");
+    }
+
+    // 等待期間遊戲可能已結束、PID 被別的程式拿去用。
+    internal static void ThrowIfNotGameProcess(int processId)
+    {
+        string name;
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            name = process.ProcessName;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            throw new InvalidOperationException($"遊戲（PID {processId}）已經結束，沒有注入 Dalamud");
+        }
+
+        if (!name.Equals("ffxiv_dx11", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"PID {processId} 現在是 {name}，不是遊戲，沒有注入 Dalamud");
+    }
+
+    internal static string FormatExitCode(int exitCode) => $"退出碼 {exitCode}，0x{exitCode:X8}";
 
     /// <summary>
     /// Find .NET runtime path.
@@ -635,6 +780,8 @@ public class DalamudService
         bool safeMode = false,
         bool isManualInject = false)
     {
+        ThrowIfNotGameProcess(gamePid);
+
         var launchArguments = new List<string>();
 
         if (isManualInject)
@@ -702,52 +849,64 @@ public class DalamudService
             ReportStatus("警告: 未指定 .NET Runtime 路徑！");
         }
 
-        var dalamudProcess = Process.Start(psi);
-        if (dalamudProcess == null)
-            throw new Exception("無法啟動 Dalamud.Injector.exe");
+        return RunInjector(psi, TimeSpan.FromSeconds(60), ReportStatus);
+    }
+
+    /// <summary>
+    /// Run the injector and return everything it printed. Throws with the exit code and the output when it fails.
+    /// </summary>
+    internal static string RunInjector(ProcessStartInfo psi, TimeSpan timeout, Action<string> reportStatus)
+    {
+        using var process = Process.Start(psi) ?? throw new Exception("無法啟動 Dalamud.Injector.exe");
 
         var output = new StringBuilder();
         var error = new StringBuilder();
+        var outputClosed = new TaskCompletionSource();
+        var errorClosed = new TaskCompletionSource();
 
-        dalamudProcess.OutputDataReceived += (s, e) =>
+        void Collect(StringBuilder target, TaskCompletionSource closed, string prefix, string? line)
         {
-            if (e.Data != null)
+            if (line == null)
             {
-                output.AppendLine(e.Data);
-                ReportStatus($"[Injector] {e.Data}");
+                closed.TrySetResult();
+                return;
             }
-        };
-        dalamudProcess.ErrorDataReceived += (s, e) =>
-        {
-            if (e.Data != null)
-            {
-                error.AppendLine(e.Data);
-                ReportStatus($"[Injector Error] {e.Data}");
-            }
-        };
 
-        dalamudProcess.BeginOutputReadLine();
-        dalamudProcess.BeginErrorReadLine();
-
-        if (!dalamudProcess.WaitForExit(60000))
-        {
-            dalamudProcess.Kill();
-            throw new Exception("Dalamud.Injector.exe 逾時");
+            lock (target) target.AppendLine(line);
+            reportStatus($"{prefix} {line}");
         }
 
-        var fullOutput = output.ToString().Trim();
-        var fullError = error.ToString().Trim();
-
-        if (dalamudProcess.ExitCode != 0)
+        string Combined()
         {
-            var errorMsg = string.IsNullOrEmpty(fullError) ? fullOutput : fullError;
-            throw new Exception($"注入失敗 (退出碼 {dalamudProcess.ExitCode}): {errorMsg}");
+            string text, errorText;
+            lock (output) text = output.ToString().Trim();
+            lock (error) errorText = error.ToString().Trim();
+            return $"{text}\n{errorText}".Trim();
         }
 
-        // Return combined output for diagnostic purposes
-        if (!string.IsNullOrEmpty(fullError))
-            return $"{fullOutput}\n{fullError}".Trim();
-        return fullOutput;
+        process.OutputDataReceived += (_, e) => Collect(output, outputClosed, "[Injector]", e.Data);
+        process.ErrorDataReceived += (_, e) => Collect(error, errorClosed, "[Injector Error]", e.Data);
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        var exited = process.WaitForExit((int)timeout.TotalMilliseconds);
+        if (!exited)
+            process.Kill();
+
+        // 行程結束後輸出事件可能還在路上。不用無參數的 WaitForExit()：子行程若握著管線，它會永遠等下去。
+        Task.WaitAll(new Task[] { outputClosed.Task, errorClosed.Task }, TimeSpan.FromSeconds(5));
+
+        if (!exited)
+            throw new Exception($"Dalamud.Injector.exe 逾時（{timeout.TotalSeconds:0} 秒）: {Combined()}".TrimEnd(' ', ':'));
+
+        if (process.ExitCode != 0)
+        {
+            var message = Combined();
+            throw new Exception(
+                $"注入失敗（{FormatExitCode(process.ExitCode)}）: {(message.Length == 0 ? "注入器沒有輸出任何訊息" : message)}");
+        }
+
+        return Combined();
     }
 
     public bool IsGameVersionSupported(string gameVersion) => true;
@@ -850,6 +1009,12 @@ public class DalamudService
         {
             ReportStatus("驗證已安裝的 Dalamud...");
             ValidateDalamudPath(GetEffectiveDalamudPath());
+
+            // 手動指定的目錄由使用者自己管理，內容不驗。
+            if (SourceMode == DalamudSourceMode.AutoDownload &&
+                DalamudPackage.FindDamagedFiles(_dalamudDirectory.FullName) is { Count: > 0 } damaged)
+                throw new InvalidOperationException(
+                    $"已安裝的 Dalamud 有 {damaged.Count} 個檔案損壞（{string.Join("、", damaged.Take(3))}），需要連線重新下載。");
 
             if (FindDotNetRuntime() == null)
                 throw new InvalidOperationException("找不到可用的 .NET Runtime。");

@@ -7,7 +7,7 @@ namespace FFXIVSimpleLauncher.Services;
 internal static class PatchCacheCleaner
 {
     private static readonly Regex VersionPattern = new(@"\A[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{4}\.[0-9]{4}\z");
-    private static readonly Regex PatchPattern = new(@"\A[DH](?<version>[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{4}\.[0-9]{4})\.patch\z", RegexOptions.IgnoreCase);
+    private static readonly Regex PatchPattern = new(@"\A[DH](?<version>[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{4}\.[0-9]{4})\.patch(\.part)?\z", RegexOptions.IgnoreCase);
 
     // Only known patch files at or below the installed repository version are disposable.
     // Never follow directory links or remove unknown files / unfinished newer downloads.

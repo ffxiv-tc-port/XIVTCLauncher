@@ -1,3 +1,22 @@
+<!-- ffxiv-tc-port 繁體中文說明開始 -->
+# XIVTCLauncher(台服 fork)
+
+台服啟動器 FFXIVSimpleLauncher（作者 cycleapple，上游 [cycleapple/XIVTCLauncher](https://github.com/cycleapple/XIVTCLauncher)）的 fork。它負責登入台服（可存帳號、自動產生 OTP）、檢查遊戲更新，並在啟動遊戲時注入 Dalamud。
+
+**下載本 fork 的版本**：[Releases](https://github.com/ffxiv-tc-port/XIVTCLauncher/releases)。下方上游原始 README 的下載連結指向上游版本，不是這一版。
+
+## 與上游的差異
+
+- 自動下載的 Dalamud 改抓 [ffxiv-tc-port/Dalamud](https://github.com/ffxiv-tc-port/Dalamud/releases) 的發布版（台服 7.3 用），不抓 yanmucorp 的版本。
+- 啟動器自我更新改抓這個 repo 的發布版，版號比較改成看完整四段（`7.30.0.N`）。
+- GitHub 的最新發布版裡找不到 Dalamud 檔案時，改用這個 repo 的備援清單，不直接失敗。
+- 其餘功能跟上游相同；上游有新版時由我們人工合併，不會自動同步。
+
+---
+
+以下為上游原始 README，內容未經修改：
+
+<!-- ffxiv-tc-port 繁體中文說明結束 -->
 # XIVTCLauncher (FFXIVSimpleLauncher)
 
 [English](README_en.md) | [繁體中文](README.md)

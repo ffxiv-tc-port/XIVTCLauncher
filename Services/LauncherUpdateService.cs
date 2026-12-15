@@ -16,18 +16,18 @@ namespace FFXIVSimpleLauncher.Services;
 /// </summary>
 public class LauncherUpdateService
 {
-    private const string RepositoryBaseUrl = "https://github.com/cycleapple/XIVTCLauncher";
-    private const string ReleasesApiUrl = "https://api.github.com/repos/cycleapple/XIVTCLauncher/releases/latest";
+    internal const string RepositoryBaseUrl = "https://github.com/ffxiv-tc-port/XIVTCLauncher";
+    private const string ReleasesApiUrl = "https://api.github.com/repos/ffxiv-tc-port/XIVTCLauncher/releases/latest";
     private const string ReleasesPageUrl = RepositoryBaseUrl + "/releases";
-    private const string StableManifestUrl = RepositoryBaseUrl + "/releases/latest/download/latest-release.json";
+    internal const string StableManifestUrl = RepositoryBaseUrl + "/releases/latest/download/latest-release.json";
 
     private static readonly string[] ManifestUrls =
     {
         StableManifestUrl,
-        "https://raw.githubusercontent.com/cycleapple/XIVTCLauncher/main/cdn/launcher/latest-release.json",
+        "https://raw.githubusercontent.com/ffxiv-tc-port/XIVTCLauncher/main/cdn/launcher/latest-release.json",
         ReleasesApiUrl,
-        "https://cdn.jsdelivr.net/gh/cycleapple/XIVTCLauncher@main/cdn/launcher/latest-release.json",
-        "https://fastly.jsdelivr.net/gh/cycleapple/XIVTCLauncher@main/cdn/launcher/latest-release.json"
+        "https://cdn.jsdelivr.net/gh/ffxiv-tc-port/XIVTCLauncher@main/cdn/launcher/latest-release.json",
+        "https://fastly.jsdelivr.net/gh/ffxiv-tc-port/XIVTCLauncher@main/cdn/launcher/latest-release.json"
     };
 
     private readonly HttpClient _httpClient;
@@ -45,7 +45,7 @@ public class LauncherUpdateService
 
     public LauncherUpdateService()
         : this(CreateHttpClient(),
-            Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.0.0",
+            Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.0.0.0",
             new DirectoryInfo(Path.Combine(Path.GetTempPath(), "XIVTCLauncher-Update")))
     {
     }
@@ -292,9 +292,16 @@ public class LauncherUpdateService
         Environment.Exit(0);
     }
 
-    public static bool TryApplyUpdateFromCommandLine(IReadOnlyList<string> args, out int exitCode)
+    public static bool TryApplyUpdateFromCommandLine(
+        IReadOnlyList<string> args, out int exitCode, out LauncherUpdateFailure? failure) =>
+        TryApplyUpdateFromCommandLine(
+            args, Path.Combine(Path.GetTempPath(), "XIVTCLauncher-Update.log"), out exitCode, out failure);
+
+    internal static bool TryApplyUpdateFromCommandLine(
+        IReadOnlyList<string> args, string logPath, out int exitCode, out LauncherUpdateFailure? failure)
     {
         exitCode = 0;
+        failure = null;
         if (!args.Contains("--apply-update", StringComparer.OrdinalIgnoreCase))
             return false;
 
@@ -303,7 +310,7 @@ public class LauncherUpdateService
         var launcher = GetArgument(args, "--launcher") ?? "FFXIVSimpleLauncher.exe";
         var expectedVersion = GetArgument(args, "--version");
         var waitPidText = GetArgument(args, "--wait-pid");
-        var logPath = Path.Combine(Path.GetTempPath(), "XIVTCLauncher-Update.log");
+        var updated = false;
 
         try
         {
@@ -329,6 +336,7 @@ public class LauncherUpdateService
             var launcherPath = Path.Combine(target, launcher);
             if (!File.Exists(launcherPath))
                 throw new FileNotFoundException("更新後找不到啟動器", launcherPath);
+            updated = true;
 
             File.AppendAllText(logPath, $"[{DateTime.Now:O}] 更新完成，重新啟動 {launcherPath}{Environment.NewLine}");
             Process.Start(new ProcessStartInfo
@@ -341,6 +349,7 @@ public class LauncherUpdateService
         catch (Exception ex)
         {
             exitCode = 1;
+            failure = DescribeFailure(ex, updated, target, launcher, logPath);
             try
             {
                 File.AppendAllText(logPath, $"[{DateTime.Now:O}] 更新失敗：{ex}{Environment.NewLine}");
@@ -352,6 +361,26 @@ public class LauncherUpdateService
         }
 
         return true;
+    }
+
+    private static LauncherUpdateFailure DescribeFailure(
+        Exception error, bool updated, string? target, string launcher, string logPath)
+    {
+        var details = $"原因：{error.Message}\n\n詳細記錄：{logPath}";
+        if (updated)
+            return new($"啟動器已更新完成，但無法自動重新開啟，請手動開啟。\n\n{details}", null);
+        if (error is TimeoutException)
+            return new($"啟動器更新沒有完成：原本的啟動器還沒關閉。請關閉它之後再更新一次。\n\n{details}", null);
+        if (error is IncompleteRollbackException)
+            return new($"啟動器更新失敗，而且舊版檔案沒有完全還原。請從下列網址重新下載啟動器（設定會保留）：\n{ReleasesPageUrl}\n\n{details}", null);
+
+        string? previous = null;
+        if (!string.IsNullOrWhiteSpace(target) && File.Exists(Path.Combine(target, launcher)))
+            previous = Path.Combine(target, launcher);
+        return new(
+            "啟動器更新失敗，舊版沒有受影響。" +
+            (previous == null ? string.Empty : "按「確定」後會重新開啟舊版。") + $"\n\n{details}",
+            previous);
     }
 
     internal static void ApplyFilesTransactionally(
@@ -368,6 +397,7 @@ public class LauncherUpdateService
 
         Directory.CreateDirectory(targetRoot);
         Directory.CreateDirectory(backupRoot);
+        var keepBackup = false;
 
         try
         {
@@ -397,20 +427,41 @@ public class LauncherUpdateService
 
             validate?.Invoke();
         }
-        catch
+        catch (Exception ex)
         {
             foreach (var createdFile in createdFiles)
                 TryDeleteFile(createdFile);
             foreach (var (backup, target) in backedUpFiles.AsEnumerable().Reverse())
             {
-                try { CopyFileWithRetry(backup, target); } catch { }
+                try
+                {
+                    // 被鎖住而沒換成的檔案內容還是舊的，不需要寫回。
+                    if (!FilesEqual(backup, target))
+                        CopyFileWithRetry(backup, target);
+                }
+                catch
+                {
+                    keepBackup = true;
+                }
             }
+            if (keepBackup)
+                throw new IncompleteRollbackException($"{ex.Message}（舊版備份在 {backupRoot}）", ex);
             throw;
         }
         finally
         {
-            TryDeleteDirectory(backupRoot);
+            if (!keepBackup)
+                TryDeleteDirectory(backupRoot);
         }
+    }
+
+    private static bool FilesEqual(string left, string right)
+    {
+        if (!File.Exists(right) || new FileInfo(left).Length != new FileInfo(right).Length)
+            return false;
+        using var leftStream = new FileStream(left, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var rightStream = new FileStream(right, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        return SHA256.HashData(leftStream).AsSpan().SequenceEqual(SHA256.HashData(rightStream));
     }
 
     internal static void ExtractZipSafely(string zipPath, string destinationDir)
@@ -450,14 +501,18 @@ public class LauncherUpdateService
             : null;
     }
 
+    // 版號是 <台服版號基準>.N（7.25.0.N→7.30.0.N），四段依序數值比較；缺的段補 0（1.19.0＝1.19.0.0），否則 System.Version 把缺段當 -1 而比較不等。
     internal static int CompareVersions(string v1, string v2)
     {
         if (!Version.TryParse(v1, out var version1))
             return -1;
         if (!Version.TryParse(v2, out var version2))
             return 1;
-        return version1.CompareTo(version2);
+        return Normalize(version1).CompareTo(Normalize(version2));
     }
+
+    private static Version Normalize(Version v) =>
+        new(v.Major, v.Minor, Math.Max(v.Build, 0), Math.Max(v.Revision, 0));
 
     private static async Task<string> ComputeSha256Async(string path, CancellationToken ct)
     {
@@ -476,8 +531,8 @@ public class LauncherUpdateService
         if (string.IsNullOrWhiteSpace(expectedVersion))
             return;
 
-        var actualVersion = AssemblyName.GetAssemblyName(assembly).Version?.ToString(3);
-        if (!string.Equals(actualVersion, expectedVersion, StringComparison.OrdinalIgnoreCase))
+        var actualVersion = AssemblyName.GetAssemblyName(assembly).Version?.ToString();
+        if (actualVersion == null || CompareVersions(actualVersion, expectedVersion) != 0)
             throw new InvalidDataException($"更新包版本不符：預期 {expectedVersion}，實際 {actualVersion ?? "未知"}");
     }
 
@@ -589,6 +644,11 @@ public class LauncherUpdateService
         }
     }
 }
+
+/// <summary>Why a launcher update failed, and the untouched launcher to reopen (null when reopening would not help).</summary>
+public sealed record LauncherUpdateFailure(string Message, string? LauncherToReopen);
+
+internal sealed class IncompleteRollbackException(string message, Exception inner) : IOException(message, inner);
 
 public sealed class GitHubRateLimitException : HttpRequestException
 {
